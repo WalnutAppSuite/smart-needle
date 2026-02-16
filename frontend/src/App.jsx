@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef } from "react";
+import axios from "axios";
 import "./App.css";
 import logo from "./assets/logo.png";
+
+const API_URL = "http://localhost:9091";
 
 function ImageWithOverlay({ src, faces }) {
   const imgRef = useRef(null);
@@ -92,8 +95,8 @@ function PhotoCard({ photo, onPhotoClick, onDelete }) {
               </span>
             ))}
         </div>
-        <button 
-          className="delete-btn" 
+        <button
+          className="delete-btn"
           onClick={() => onDelete(photo.path)}
           title="Delete this photo"
         >
@@ -118,6 +121,7 @@ function App() {
   const [modalHiddenTags, setModalHiddenTags] = useState(new Set());
   const [showUnknown, setShowUnknown] = useState(false);
   const [threshold, setThreshold] = useState(0.40);
+  const [verifyFile, setVerifyFile] = useState(null);
 
   const notify = (msg, type = 'success') => {
     setBanner({ msg, type });
@@ -178,21 +182,63 @@ function App() {
     console.log("Starting scan for:", folderPath);
     setLoading(true);
     try {
-      const response = await fetch("http://localhost:9091/scan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ folder_path: folderPath }),
-      });
-      const data = await response.json();
-      console.log("Scan result:", data);
-      notify(
-        `✅ Scan complete! Found ${data.new_photos} new photos. Total: ${data.total_photos}`
-      );
+      // 1) start async scan
+      const start = await axios.post(`${API_URL}/scan`, { folder_path: folderPath });
+      const taskId = start.data.task_id;
+
+      // 2) poll task status
+      const poll = async () => {
+        const r = await axios.get(`${API_URL}/tasks/${taskId}`);
+        return r.data;
+      };
+
+      const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+      while (true) {
+        const status = await poll();
+
+        if (status.status === "completed") {
+          const result = status.result || {};
+          // Using notify instead of toast, and fallback for result keys
+          notify(
+            `✅ Scan complete! Found ${result.total_images_found ?? result.new ?? 0} photos.`
+          );
+          if (activeTab === "gallery") loadPhotos();
+          break;
+        }
+
+        if (status.status === "failed") {
+          notify(status.error || "Scan failed", 'error');
+          break;
+        }
+
+        await sleep(1000);
+      }
     } catch (err) {
       console.error("Scan error:", err);
       notify(`❌ Error scanning: ${err.message}`, 'error');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleVerify = async (file) => {
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("threshold", "0.35"); // Using user suggested default, or could use state 'threshold'
+
+      const res = await axios.post(`${API_URL}/verify`, form, {
+        headers: { "Content-Type": "multipart/form-data" }
+      });
+
+      if (res.data.status === "ok") {
+        notify(`✅ Matched: ${res.data.student_name}`);
+      } else {
+        notify("❌ Unknown / No face detected", "error");
+      }
+    } catch (e) {
+      notify("Verify failed", "error");
     }
   };
 
@@ -224,7 +270,7 @@ function App() {
       notify(
         `✅ SUCCESS! ${data.message}`
       );
-      
+
       // Auto-switch to relevant tab
       if (type === "reference") {
         setActiveTab("faces");
@@ -443,6 +489,12 @@ function App() {
           >
             👥 Face Management
           </button>
+          <button
+            className={activeTab === "verify" ? "active" : ""}
+            onClick={() => setActiveTab("verify")}
+          >
+            🔍 Verify ID
+          </button>
           <button className={activeTab === 'settings' ? 'active' : ''} onClick={() => setActiveTab('settings')}>
             ⚙️ Settings
           </button>
@@ -451,7 +503,7 @@ function App() {
 
       {/* Main Content */}
       <div className="main-content">
-        
+
         {/* Visual Notification Banner */}
         {banner && (
           <div className={`notification-banner ${banner.type}`}>
@@ -476,7 +528,7 @@ function App() {
                 <button className="close-btn" onClick={() => setSelectedFace(null)}>✕</button>
               </div>
               <div className="inspect-body">
-                <ImageWithOverlay 
+                <ImageWithOverlay
                   src={`http://localhost:9091/image?path=${encodeURIComponent(selectedFace.photo_path || "")}`}
                   faces={[{ bbox: selectedFace.bbox, name: selectedFace.name }]}
                 />
@@ -495,7 +547,7 @@ function App() {
                 <button className="close-btn" onClick={() => { setSelectedPhoto(null); setModalHiddenTags(new Set()); }}>✕</button>
               </div>
               <div className="inspect-body">
-                <ImageWithOverlay 
+                <ImageWithOverlay
                   src={`http://localhost:9091/image?path=${encodeURIComponent(selectedPhoto.path)}`}
                   faces={selectedPhoto.faces.filter(f => f.name === 'Unknown' || !modalHiddenTags.has(f.name))}
                 />
@@ -505,8 +557,8 @@ function App() {
                   {selectedPhoto.faces
                     .filter(f => f.name !== "Unknown")
                     .map((f, i) => (
-                      <span 
-                        key={i} 
+                      <span
+                        key={i}
                         className={`tag known clickable ${modalHiddenTags.has(f.name) ? 'disabled' : ''}`}
                         onClick={() => setModalHiddenTags(prev => {
                           const next = new Set(prev);
@@ -547,34 +599,34 @@ function App() {
               style={{ display: "flex", gap: "2rem", flexWrap: "wrap" }}
             >
               {/* ID Cards Zone */}
-              <div className="scan-card upload-zone" 
-                   style={{ flex: 1, minWidth: '300px', borderColor: '#00fff2' }}
-                   onDragOver={(e) => e.preventDefault()}
-                   onDrop={(e) => handleDrop(e, 'reference')}>
+              <div className="scan-card upload-zone"
+                style={{ flex: 1, minWidth: '300px', borderColor: '#00fff2' }}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => handleDrop(e, 'reference')}>
                 <h3>🪪 Upload ID Cards</h3>
                 <p>Filename will be used as Name (e.g. "John.jpg")</p>
                 <div style={{ fontSize: '0.8rem', color: '#00fff2', marginBottom: '1rem' }}>Legacy Face Data will be created</div>
                 <button className="secondary-btn" onClick={() => document.getElementById('ref-upload').click()} disabled={loading}>
                   {loading ? '⏳ Uploading...' : 'Select ID Cards'}
                 </button>
-                <input 
+                <input
                   type="file" multiple accept="image/*" style={{ display: 'none' }} id="ref-upload"
                   onChange={(e) => handleFileSelect(e, 'reference')}
                 />
               </div>
 
               {/* Event Photos Zone */}
-              <div className="scan-card upload-zone" 
-                   style={{ flex: 1, minWidth: '300px', borderColor: '#ffe600' }}
-                   onDragOver={(e) => e.preventDefault()}
-                   onDrop={(e) => handleDrop(e, 'event')}>
+              <div className="scan-card upload-zone"
+                style={{ flex: 1, minWidth: '300px', borderColor: '#ffe600' }}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => handleDrop(e, 'event')}>
                 <h3>📸 Upload Event Photos</h3>
                 <p>System will match faces to ID cards</p>
                 <div style={{ fontSize: '0.8rem', color: '#ffe600', marginBottom: '1rem' }}>Automatic Tagging & Grouping</div>
                 <button className="secondary-btn" onClick={() => document.getElementById('evt-upload').click()} disabled={loading}>
                   {loading ? '⏳ Uploading...' : 'Select Event Photos'}
                 </button>
-                <input 
+                <input
                   type="file" multiple accept="image/*" style={{ display: 'none' }} id="evt-upload"
                   onChange={(e) => handleFileSelect(e, 'event')}
                 />
@@ -638,8 +690,8 @@ function App() {
             <div className="header-actions">
               <div className="header-title-row">
                 <h1>Gallery ({photos.length})</h1>
-                <button 
-                  className="secondary-btn rematch-btn" 
+                <button
+                  className="secondary-btn rematch-btn"
                   onClick={handleRematch}
                   title="Re-match all faces using current ID cards"
                 >
@@ -658,30 +710,30 @@ function App() {
                 />
                 <button onClick={() => loadPhotos(searchQuery)}>Search</button>
               </div>
-              
+
               <div className="gallery-controls-row">
                 <div className="threshold-control">
                   <label>
-                    Matching Sensitivity: <strong>{( (1 - threshold) * 100 ).toFixed(0)}%</strong>
+                    Matching Sensitivity: <strong>{((1 - threshold) * 100).toFixed(0)}%</strong>
                     <span className="hint-text">(Higher = catch more faces, Lower = fewer false matches)</span>
                   </label>
-                  <input 
-                    type="range" min="0.1" max="0.8" step="0.01" 
-                    value={threshold} 
+                  <input
+                    type="range" min="0.1" max="0.8" step="0.01"
+                    value={threshold}
                     onChange={(e) => handleUpdateThreshold(parseFloat(e.target.value))}
                     onMouseUp={handleRematch} // Trigger rematch when user stops sliding
                   />
                 </div>
-                
+
                 <div className="debug-toggle">
                   <label>
-                    <input 
-                      type="checkbox" 
-                      checked={showUnknown} 
+                    <input
+                      type="checkbox"
+                      checked={showUnknown}
                       onChange={(e) => {
                         setShowUnknown(e.target.checked);
                         window.showAllFaces = e.target.checked;
-                      }} 
+                      }}
                     />
                     Show all detected faces (including Unknowns)
                   </label>
@@ -691,11 +743,11 @@ function App() {
 
             <div className="gallery-grid">
               {photos.map((photo, i) => (
-                <PhotoCard 
-                  key={i} 
-                  photo={photo} 
-                  onPhotoClick={setSelectedPhoto} 
-                  onDelete={deletePhoto} 
+                <PhotoCard
+                  key={i}
+                  photo={photo}
+                  onPhotoClick={setSelectedPhoto}
+                  onDelete={deletePhoto}
                 />
               ))}
             </div>
@@ -724,8 +776,8 @@ function App() {
                       placeholder="Enter Name"
                     />
                   </div>
-                  <button 
-                    className="delete-btn" 
+                  <button
+                    className="delete-btn"
                     onClick={(e) => { e.stopPropagation(); deleteFace(face.id); }}
                     title="Delete this face"
                   >
@@ -737,24 +789,54 @@ function App() {
           </div>
         )}
 
+        {/* VERIFY VIEW */}
+        {activeTab === "verify" && (
+          <div className="view-container">
+            <div className="scan-card">
+              <h3>Verify Student Identity</h3>
+
+              <p style={{ opacity: 0.8 }}>
+                The system will detect the face and return the matched student name.
+              </p>
+
+              <input
+                type="file"
+                accept="image/*"
+                onChange={(e) => setVerifyFile(e.target.files?.[0] || null)}
+                style={{ marginTop: 12 }}
+              />
+
+              <button
+                onClick={() => verifyFile && handleVerify(verifyFile)}
+                disabled={!verifyFile}
+                style={{ marginTop: 12 }}
+              >
+                Verify Photo
+              </button>
+            </div>
+          </div>
+        )}
+
+
+
         {/* SETTINGS VIEW */}
         {activeTab === 'settings' && (
           <div className="view-container">
             <h1>⚙️ Settings & Data Management</h1>
-            
+
             <div className="scan-card" style={{ marginBottom: '2rem' }}>
               <h3>🗑️ Quick Delete Shortcuts</h3>
               <p className="hint">Manage your uploaded data with these quick actions.</p>
-              
+
               <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '1.5rem' }}>
-                
+
                 <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', padding: '1rem', background: 'rgba(0, 255, 242, 0.05)', borderRadius: '8px' }}>
                   <div style={{ flex: 1 }}>
                     <strong style={{ color: '#00fff2' }}>Clear All ID Cards</strong>
                     <p style={{ margin: '0.5rem 0 0 0', fontSize: '0.9rem', opacity: 0.8 }}>Delete all uploaded ID card reference faces. Event photos will be kept.</p>
                   </div>
-                  <button 
-                    className="secondary-btn" 
+                  <button
+                    className="secondary-btn"
                     onClick={clearReferences}
                     disabled={loading}
                     style={{ minWidth: '120px' }}
@@ -768,8 +850,8 @@ function App() {
                     <strong style={{ color: '#ffe600' }}>Clear All Event Photos</strong>
                     <p style={{ margin: '0.5rem 0 0 0', fontSize: '0.9rem', opacity: 0.8 }}>Delete all event photos and their detected faces. ID cards will be kept.</p>
                   </div>
-                  <button 
-                    className="secondary-btn" 
+                  <button
+                    className="secondary-btn"
                     onClick={clearEvents}
                     disabled={loading}
                     style={{ minWidth: '120px' }}
@@ -783,8 +865,8 @@ function App() {
                     <strong style={{ color: '#fff' }}>Re-scan & Re-match Faces</strong>
                     <p style={{ margin: '0.5rem 0 0 0', fontSize: '0.9rem', opacity: 0.8 }}>Update recognition for all uploaded photos using current ID cards. Use this if recognition seems wrong.</p>
                   </div>
-                  <button 
-                    className="primary-btn" 
+                  <button
+                    className="primary-btn"
                     onClick={handleRematch}
                     disabled={loading}
                     style={{ minWidth: '120px', background: '#444' }}
@@ -798,8 +880,8 @@ function App() {
                     <strong style={{ color: '#ff4444' }}>⚠️ Reset Everything</strong>
                     <p style={{ margin: '0.5rem 0 0 0', fontSize: '0.9rem', opacity: 0.8 }}>Delete ALL data: ID cards, event photos, faces, and thumbnails. This cannot be undone!</p>
                   </div>
-                  <button 
-                    className="primary-btn" 
+                  <button
+                    className="primary-btn"
                     onClick={resetAll}
                     disabled={loading}
                     style={{ minWidth: '120px', background: '#ff4444' }}
