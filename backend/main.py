@@ -6,7 +6,7 @@ import numpy as np
 import logging
 import threading
 import time
-from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, UploadFile, File
+from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -218,6 +218,82 @@ def process_folder_task(task_id, folder_path):
             TASKS[task_id]["status"] = "failed"
             TASKS[task_id]["error"] = str(e)
 
+def scan_folder_sync(folder_path: str) -> dict:
+    """
+    Synchronous scan for local folders.
+    Returns counts even if you don't implement frontend polling.
+    """
+    if not os.path.isdir(folder_path):
+        raise HTTPException(status_code=400, detail="Directory not found")
+
+    exts = (".jpg", ".jpeg", ".png")
+    total_images_found = 0
+    photos_with_faces = 0
+    faces_detected = 0
+
+    for root, dirs, files in os.walk(folder_path):
+        for file in files:
+            if not file.lower().endswith(exts):
+                continue
+
+            total_images_found += 1
+            full_path = os.path.join(root, file)
+
+            faces_found = get_embedding_data(full_path)  # returns [] if no face
+            faces_detected += len(faces_found)
+
+            # same greedy assignment logic as your background function
+            face_match_list = []
+            for face_data in faces_found:
+                matches = find_all_matches(face_data["embedding"])
+                face_match_list.append({"data": face_data, "matches": matches})
+
+            used_names = set()
+            all_possibilities = []
+            for idx, fml in enumerate(face_match_list):
+                for name, dist, fid in fml["matches"]:
+                    all_possibilities.append((idx, name, dist, fid))
+
+            all_possibilities.sort(key=lambda x: x[2])
+
+            final_assignments = {}
+            for f_idx, name, dist, fid in all_possibilities:
+                if f_idx not in final_assignments and name not in used_names:
+                    final_assignments[f_idx] = {"name": name, "fid": fid}
+                    used_names.add(name)
+
+            faces_metadata = []
+            for idx, fml in enumerate(face_match_list):
+                face_data = fml["data"]
+                bbox = face_data["bbox"]
+                assignment = final_assignments.get(idx, {})
+                faces_metadata.append({
+                    "bbox": bbox,
+                    "name": assignment.get("name", "Unknown"),
+                    "matched_id": assignment.get("fid"),
+                    "embedding": face_data["embedding"],
+                    "norm": face_data.get("norm")
+                })
+
+            DB["photos"][full_path] = {
+                "filename": file,
+                "path": full_path,
+                "faces": faces_metadata
+            }
+
+            if len(faces_metadata) > 0:
+                photos_with_faces += 1
+
+    save_db()
+    return {
+        "scanned_path": os.path.normpath(folder_path),
+        "total_images_found": total_images_found,
+        "photos_with_faces": photos_with_faces,
+        "faces_detected": faces_detected,
+        "db_total_photos": len(DB["photos"])
+    }
+
+
 # ---------------------------------------------------------
 # MODELS
 # ---------------------------------------------------------
@@ -267,6 +343,14 @@ def scan_folder(request: ScanRequest, background_tasks: BackgroundTasks):
     background_tasks.add_task(process_folder_task, task_id, folder_path)
     
     return {"task_id": task_id, "message": "Scan started in background"}
+
+@app.post("/scan/sync")
+def scan_folder_sync_api(request: ScanRequest):
+    """
+    Use this endpoint if your frontend expects immediate counts.
+    """
+    return scan_folder_sync(request.folder_path)
+
 
 @app.get("/tasks/{task_id}")
 def get_task_status(task_id: str):
@@ -609,8 +693,8 @@ def get_embedding_data(img_path):
         results = DeepFace.represent(
             img_path=img_path, 
             model_name=MODEL_NAME, 
-            detector_backend=DETECTOR_BACKEND,
-            enforce_detection=True,
+            detector_backend="opencv",
+            enforce_detection=False,
             align=True
         )
         
@@ -789,6 +873,76 @@ async def upload_reference(background_tasks: BackgroundTasks, files: List[Upload
     run_auto_rescan(background_tasks) 
     
     return {"message": f"Registered {uploaded_count} ID Cards. Auto-rescan started.", "count": uploaded_count}
+
+@app.post("/verify")
+async def verify(file: UploadFile = File(...), threshold: float = Form(0.35)):
+    """
+    Upload 1 photo and return the best matched student name (or Unknown).
+    threshold: smaller = stricter, larger = more lenient (try 0.30–0.45)
+    """
+
+    # 0) Ensure reference DB exists
+    if "faces" not in DB or len(DB["faces"]) == 0:
+        return {
+            "status": "no_reference_faces",
+            "student_name": None,
+            "distance": None,
+            "message": "No ID-card reference faces found. Upload ID cards first."
+        }
+
+    # 1) Save uploaded image temporarily
+    os.makedirs("uploads_verify", exist_ok=True)
+    tmp_path = os.path.join("uploads_verify", f"{uuid.uuid4()}_{file.filename}")
+    contents = await file.read()
+    with open(tmp_path, "wb") as f:
+        f.write(contents)
+
+    try:
+        # 2) Extract embeddings from the uploaded image (uses your working DeepFace config)
+        # IMPORTANT: ensure your get_embedding_data uses detector_backend="opencv" + enforce_detection=False
+        detected = get_embedding_data(tmp_path)  # should return list of faces with "embedding"
+
+        if not detected:
+            return {
+                "status": "no_face_detected",
+                "student_name": None,
+                "distance": None
+            }
+
+        # 3) Take best match for the FIRST detected face
+        query_emb = detected[0]["embedding"]
+
+        # Use existing matcher to find best match
+        matches = find_all_matches(query_emb, threshold=2.0)
+        
+        best_name = None
+        best_dist = None
+        best_face_id = None
+        
+        if matches:
+            best_name, best_dist, best_face_id = matches[0]
+
+        if best_name is None or best_dist is None or best_dist > threshold:
+            return {
+                "status": "unknown",
+                "student_name": None,
+                "distance": float(best_dist) if best_dist is not None else None
+            }
+
+        return {
+            "status": "ok",
+            "student_name": best_name,
+            "distance": float(best_dist),
+            "matched_face_id": best_face_id
+        }
+
+    finally:
+        # cleanup temp file
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
 
 @app.post("/upload/event")
 async def upload_event(files: List[UploadFile] = File(...)):
